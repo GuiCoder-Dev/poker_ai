@@ -1,0 +1,9 @@
+.venv/
+.env
+__pycache__/
+training/datasets/
+training/scripts/capture_region.json
+.github/modernize/
+runs/
+*.pt
+'@ | Out-File -Encoding ascii .gitignore
