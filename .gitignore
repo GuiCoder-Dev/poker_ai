@@ -3,7 +3,7 @@
 __pycache__/
 training/datasets/
 training/scripts/capture_region.json
+training/models
 .github/modernize/
 runs/
 *.pt
-'@ | Out-File -Encoding ascii .gitignore
