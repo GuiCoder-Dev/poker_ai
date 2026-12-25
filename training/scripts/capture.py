@@ -7,7 +7,8 @@ Como funciona:
   2. Essa região é salva em `capture_region.json` e reaproveitada nas próximas
      execuções (assim todos os prints têm exatamente o mesmo tamanho).
   3. A partir daí, a cada 8 segundos ele captura só a região da mesa e salva
-     um PNG em `training/datasets/raw/`.
+     um PNG em `training/datasets/captures/capture_001/`. Cada vez que você roda
+     o script, ele cria uma pasta nova (capture_002, capture_003...).
   4. Para parar, aperte Ctrl+C no terminal.
 
 Uso (rodando a partir da pasta poker_ai):
@@ -20,24 +21,17 @@ import argparse
 import json
 import time
 from datetime import datetime
-from pathlib import Path
 
 import cv2  # OpenCV: usado para mostrar a imagem, selecionar a região e salvar o PNG
 import mss  # Biblioteca rápida de captura de tela
 import numpy as np
 
+from folders import CAPTURES_DIR, SCRIPTS_DIR, new_folder
+
 # ---------------------------------------------------------------------------
 # Caminhos do projeto
 # ---------------------------------------------------------------------------
-# Usamos caminhos RELATIVOS ao próprio arquivo, e não "C:\Users\...", para o
-# script funcionar em qualquer computador / pasta onde o projeto estiver.
-#
-# __file__            -> poker_ai/training/scripts/capture.py
-# parents[0]          -> poker_ai/training/scripts
-# parents[1]          -> poker_ai/training
-SCRIPTS_DIR = Path(__file__).resolve().parent
-TRAINING_DIR = SCRIPTS_DIR.parent
-RAW_DIR = TRAINING_DIR / "datasets" / "raw"           # onde os prints são salvos
+# As pastas de saída ficam definidas no folders.py, para todos os scripts usarem as mesmas.
 REGION_FILE = SCRIPTS_DIR / "capture_region.json"     # região da mesa escolhida
 
 
@@ -102,9 +96,6 @@ def main() -> None:
                         help="Qual monitor usar na seleção (1 = principal)")
     args = parser.parse_args()
 
-    # Garante que a pasta de saída existe (cria se precisar).
-    RAW_DIR.mkdir(parents=True, exist_ok=True)
-
     # "with" garante que o mss libera os recursos ao terminar.
     with mss.mss() as sct:
         # --- Define a região da mesa -----------------------------------------
@@ -114,7 +105,10 @@ def main() -> None:
         else:
             print(f"Usando região salva: {region}  (use --reselect para trocar)")
 
-        print(f"\nSalvando um print a cada {args.interval:g}s em: {RAW_DIR}")
+        # Cria a pasta desta execução só agora, com a região já definida: se você
+        # cancelar a seleção, não sobra uma pasta vazia.
+        out_dir = new_folder(CAPTURES_DIR, "capture")
+        print(f"\nSalvando um print a cada {args.interval:g}s em: {out_dir}")
         print("Aperte Ctrl+C para parar.\n")
 
         count = 0
@@ -124,7 +118,7 @@ def main() -> None:
 
                 # Nome do arquivo com data e hora: nunca repete e já fica em ordem.
                 name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S") + ".png"
-                cv2.imwrite(str(RAW_DIR / name), img)  # PNG = sem perda de qualidade
+                cv2.imwrite(str(out_dir / name), img)  # PNG = sem perda de qualidade
 
                 count += 1
                 print(f"[{count}] {name}")
@@ -132,7 +126,7 @@ def main() -> None:
                 time.sleep(args.interval)
         except KeyboardInterrupt:
             # Ctrl+C cai aqui: encerramos sem mostrar erro.
-            print(f"\nFim. {count} print(s) salvos em {RAW_DIR}")
+            print(f"\nFim. {count} print(s) salvos em {out_dir}")
 
 
 # Só roda o main() quando o arquivo é executado diretamente

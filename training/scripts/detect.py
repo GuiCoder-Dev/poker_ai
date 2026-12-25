@@ -1,5 +1,5 @@
 """
-detect.py — Roda o modelo treinado (best.pt) em imagens novas.
+detect.py — Roda o modelo treinado em imagens novas.
 
 A ideia:
   O treino aconteceu no Colab. Aqui só USAMOS o modelo (inferência): ele recebe
@@ -7,16 +7,18 @@ A ideia:
   não precisa de GPU.
 
 Etapas:
-  1. Carrega o modelo (training/models/best.pt).
+  1. Carrega o modelo de maior número em training/models (ex.: model_002.pt).
   2. Passa cada imagem por ele.
-  3. Salva, em training/datasets/detections/<nome da pasta>/:
+  3. Cria uma pasta nova em training/datasets/detections/, com o número do teste, o
+     nome das imagens e o modelo usado (ex.: detect_001_photos_training_1_model_001):
        - uma cópia de cada imagem com as caixas desenhadas, para conferir no olho
        - detections.json, com todas as detecções em texto
 
 Uso (com o .venv do poker_ai ativo):
-  python training/scripts/detect.py training/datasets/photos_training_1
+  python training/scripts/detect.py training/datasets/manual/photos/photos_training_1
   python training/scripts/detect.py foto.jpg              -> uma imagem só
   python training/scripts/detect.py pasta --conf 0.25     -> aceita palpites menos seguros
+  python training/scripts/detect.py pasta --model training/models/model_001.pt
 
 As imagens originais não são alteradas.
 """
@@ -31,9 +33,7 @@ import cv2
 import numpy as np
 from ultralytics import YOLO
 
-TRAINING_DIR = Path(__file__).resolve().parent.parent
-MODEL_FILE = TRAINING_DIR / "models" / "best.pt"
-OUT_ROOT = TRAINING_DIR / "datasets" / "detections"
+from folders import DETECTIONS_DIR, latest_model, new_folder
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
 
@@ -109,11 +109,15 @@ def main() -> None:
     parser.add_argument("source", type=Path, help="pasta com imagens, ou uma imagem")
     parser.add_argument("--conf", type=float, default=0.5,
                         help="confiança mínima, de 0 a 1 (padrão: 0.5)")
-    parser.add_argument("--model", type=Path, default=MODEL_FILE, help="arquivo .pt do modelo")
+    parser.add_argument("--model", type=Path, default=None,
+                        help="arquivo .pt do modelo (padrão: o de maior número em training/models)")
     args = parser.parse_args()
 
-    if not args.model.is_file():
-        sys.exit(f"Modelo não encontrado: {args.model}")
+    model_file = args.model or latest_model()
+    if model_file is None:
+        sys.exit("Nenhum modelo em training/models. O nome precisa ser como model_001.pt.")
+    if not model_file.is_file():
+        sys.exit(f"Modelo não encontrado: {model_file}")
     if not args.source.exists():
         sys.exit(f"Pasta ou imagem não encontrada: {args.source}")
 
@@ -121,12 +125,13 @@ def main() -> None:
     if not images:
         sys.exit(f"Nenhuma imagem em {args.source} (aceitas: {', '.join(sorted(IMAGE_EXTENSIONS))})")
 
-    model = YOLO(args.model)
+    print(f"Modelo: {model_file.name}\n")
+    model = YOLO(model_file)
     class_ids = {name: i for i, name in model.names.items()}
 
     source = args.source.resolve()
-    out_dir = OUT_ROOT / (source.stem if source.is_file() else source.name)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    source_name = source.stem if source.is_file() else source.name
+    out_dir = new_folder(DETECTIONS_DIR, "detect", f"_{source_name}_{model_file.stem}")
 
     report = {}
     totals = Counter()

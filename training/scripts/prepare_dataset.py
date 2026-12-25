@@ -8,22 +8,25 @@ A ideia:
 
 Etapas:
   1. Baixa do Label Studio os prints e as anotações.
-  2. Agrupa os prints por MÃO: quando o botão do dealer muda de lugar, começou outra mão.
-  3. Separa ~80% para treino e ~20% para validação, sem dividir uma mão entre os
-     dois (prints da mesma mão são quase iguais, e o teste ficaria fácil demais).
-  4. Gera as pastas, os .txt, o data.yaml e o .zip:
+  2. Agrupa as imagens em BLOCOS de imagens parecidas:
+       - captures/ ... cada MÃO é um bloco (o botão do dealer mudou de lugar = outra mão)
+       - manual/ ..... cada PASTA é um bloco (por isso: uma partida, uma pasta)
+  3. Separa ~80% para treino e ~20% para validação, sem dividir um bloco entre os
+     dois (imagens do mesmo bloco são quase iguais, e o teste ficaria fácil demais).
+  4. Gera as pastas, os .txt, o data.yaml e o .zip, com o próximo número livre:
 
-       training/datasets/yolo/
+       training/datasets/yolo/dataset_001/
          images/train/  images/val/     <- os prints
          labels/train/  labels/val/     <- um .txt por print, com o mesmo nome
          data.yaml                      <- onde estão as imagens e o nome das classes
-       training/datasets/yolo.zip
+       training/datasets/yolo/dataset_001.zip
 
 Uso (com o Label Studio aberto e o .venv do poker_ai ativo):
   python training/scripts/prepare_dataset.py
   python training/scripts/prepare_dataset.py --val 0.25   -> 25% para validação
 
-Pode rodar quantas vezes quiser: a pasta yolo/ é refeita do zero a cada execução.
+Pode rodar quantas vezes quiser: cada execução cria um dataset novo (dataset_002,
+dataset_003...) e nunca altera os anteriores.
 """
 
 import argparse
@@ -40,12 +43,10 @@ import cv2
 import numpy as np
 import requests
 
+from folders import MANUAL_DIR, YOLO_DIR, new_folder, original_images
 # Reaproveita o que já existe no preannotate.py (que está nesta mesma pasta).
-from preannotate import (CLASSES, TRAINING_DIR, LabelStudio, boxes_from_result,
-                         center, latest_annotation, load_image)
-
-OUT_DIR = TRAINING_DIR / "datasets" / "yolo"
-ZIP_FILE = TRAINING_DIR / "datasets" / "yolo.zip"
+from preannotate import (CLASSES, LabelStudio, boxes_from_result,
+                         center, image_name, latest_annotation, load_image)
 
 
 # ---------------------------------------------------------------------------
@@ -67,7 +68,7 @@ def yolo_lines(boxes: list[tuple], w: int, h: int) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Agrupar os prints por mão
+# Agrupar as imagens em blocos
 # ---------------------------------------------------------------------------
 
 def capture_time(name: str) -> datetime | None:
@@ -101,6 +102,32 @@ def group_by_hand(items: list[dict]) -> list[list[dict]]:
     return groups
 
 
+def manual_folder(name: str) -> Path | None:
+    """Devolve a pasta de manual/ onde a imagem está, ou None se ela não veio de lá."""
+    folders = [p.parent for p in original_images().get(name, []) if p.is_relative_to(MANUAL_DIR)]
+    if len(folders) > 1:
+        print(f"Aviso: {name} aparece em mais de uma pasta. Usando {folders[0].name}.")
+    return folders[0] if folders else None
+
+
+def make_blocks(items: list[dict]) -> list[list[dict]]:
+    """Junta as imagens que não podem ser separadas: por mão (captures) ou por pasta (manual).
+
+    Também anota em cada imagem a origem dela: "captures", "photos" ou "prints".
+    """
+    captures, folders = [], {}
+    for item in items:
+        folder = manual_folder(item["name"])
+        if folder is None:
+            item["source"] = "captures"
+            captures.append(item)
+        else:
+            # manual/photos/photos_training_1 -> "photos"
+            item["source"] = folder.relative_to(MANUAL_DIR).parts[0] if folder != MANUAL_DIR else "manual"
+            folders.setdefault(folder, []).append(item)
+    return group_by_hand(captures) + [folders[f] for f in sorted(folders)]
+
+
 # ---------------------------------------------------------------------------
 # Separar treino e validação
 # ---------------------------------------------------------------------------
@@ -110,15 +137,23 @@ def count_classes(items: list[dict]) -> Counter:
 
 
 def split_groups(groups: list[list[dict]], val_fraction: float) -> tuple[list[dict], list[dict]]:
-    """Escolhe quais mãos vão para a validação.
+    """Escolhe quais blocos vão para a validação.
 
     Sorteia muitas combinações e fica com a mais equilibrada: aquela em que a validação
     tem perto de `val_fraction` dos prints E das caixas de cada classe. Assim nenhuma
     classe fica sem exemplos no teste.
+
+    Se uma origem (captures, photos, prints) tem 2 blocos ou mais, ela precisa aparecer
+    nos dois lados: assim o modelo aprende com ela e também é testado nela.
     """
     everything = [i for g in groups for i in g]
     total = count_classes(everything)
     rng = random.Random(42)   # semente fixa: rodar de novo dá a mesma divisão
+
+    # Números dos blocos de cada origem, ex.: {"captures": {0, 1, 2}, "photos": {3, 4}}
+    sources: dict[str, set[int]] = {}
+    for n, g in enumerate(groups):
+        sources.setdefault(g[0]["source"], set()).add(n)
 
     best_error, best_ids = float("inf"), set()
     for _ in range(5000):
@@ -136,6 +171,9 @@ def split_groups(groups: list[list[dict]], val_fraction: float) -> tuple[list[di
         val = count_classes([i for g in ids for i in groups[g]])
         error = 3 * abs(size / len(everything) - val_fraction)
         error += sum(abs(val[c] / total[c] - val_fraction) for c in total)
+        # Punição alta para a origem que ficou inteira de um lado só, tendo blocos para dividir.
+        error += sum(100 for blocks in sources.values()
+                     if len(blocks) > 1 and (blocks <= ids or not blocks & ids))
         if error < best_error:
             best_error, best_ids = error, ids
 
@@ -148,19 +186,23 @@ def split_groups(groups: list[list[dict]], val_fraction: float) -> tuple[list[di
 # Gravar os arquivos
 # ---------------------------------------------------------------------------
 
-def write_dataset(splits: dict[str, list[dict]]) -> None:
-    # Apaga a versão anterior, para não misturar divisões antigas com a nova.
-    # (Tudo nesta pasta é gerado: os prints originais ficam em datasets/raw.)
-    if OUT_DIR.exists():
-        shutil.rmtree(OUT_DIR)
+def write_dataset(splits: dict[str, list[dict]]) -> tuple[Path, Path]:
+    """Grava o dataset em uma pasta nova e devolve os caminhos da pasta e do zip."""
+    out_dir = new_folder(YOLO_DIR, "dataset")
+    used: set[str] = set()   # nomes já gravados
 
     for split, items in splits.items():
-        images, labels = OUT_DIR / "images" / split, OUT_DIR / "labels" / split
+        images, labels = out_dir / "images" / split, out_dir / "labels" / split
         images.mkdir(parents=True)
         labels.mkdir(parents=True)
         for item in items:
             h, w = item["image"].shape[:2]
-            stem = Path(item["name"]).stem
+            # Duas imagens com o mesmo nome? A segunda ganha um _2, para não apagar a primeira.
+            stem = base = Path(item["name"]).stem
+            n = 2
+            while stem in used:
+                stem, n = f"{base}_{n}", n + 1
+            used.add(stem)
             cv2.imencode(".png", item["image"])[1].tofile(str(images / f"{stem}.png"))
             text = "\n".join(yolo_lines(item["boxes"], w, h)) + "\n"
             (labels / f"{stem}.txt").write_text(text, encoding="utf-8")
@@ -168,10 +210,12 @@ def write_dataset(splits: dict[str, list[dict]]) -> None:
     # Sem a linha "path", o YOLO usa a própria pasta do data.yaml como base.
     # Assim o mesmo arquivo funciona no seu PC e no Colab.
     names = "\n".join(f"  {i}: {c}" for i, c in enumerate(CLASSES))
-    (OUT_DIR / "data.yaml").write_text(
+    (out_dir / "data.yaml").write_text(
         f"train: images/train\nval: images/val\n\nnames:\n{names}\n", encoding="utf-8")
 
-    shutil.make_archive(str(ZIP_FILE.with_suffix("")), "zip", OUT_DIR)
+    # O zip fica ao lado da pasta e com o mesmo nome: dataset_001/ e dataset_001.zip.
+    zip_file = shutil.make_archive(str(out_dir), "zip", out_dir)
+    return out_dir, Path(zip_file)
 
 
 # ---------------------------------------------------------------------------
@@ -207,27 +251,35 @@ def main() -> None:
             continue
         img = load_image(t, ls)
         h, w = img.shape[:2]
-        items.append({"name": Path(t["data"]["image"]).name.split("-", 1)[-1],
+        items.append({"name": image_name(t),
                       "image": img, "boxes": boxes_from_result(result, w, h)})
     if ignored:
-        print(f"Aviso: {len(ignored)} prints sem anotação ficaram de fora (IDs {ignored}).")
+        print(f"Aviso: {len(ignored)} imagens sem anotação ficaram de fora (IDs {ignored}).")
 
     # --- Separar e gravar -----------------------------------------------------------
-    groups = group_by_hand(items)
+    groups = make_blocks(items)
     if len(groups) < 2:
-        sys.exit("Preciso de prints anotados de pelo menos 2 mãos para separar treino e validação.")
+        sys.exit("Preciso de imagens anotadas de pelo menos 2 mãos ou pastas para separar treino e validação.")
     train, val = split_groups(groups, args.val)
-    write_dataset({"train": train, "val": val})
+    out_dir, zip_file = write_dataset({"train": train, "val": val})
 
     # --- Resumo ---------------------------------------------------------------------
-    print(f"\n{len(items)} prints de {len(groups)} mãos: {len(train)} para treino, {len(val)} para validação.")
+    print(f"\n{len(items)} imagens em {len(groups)} blocos: {len(train)} para treino, {len(val)} para validação.")
+    in_train, in_val = Counter(i["source"] for i in train), Counter(i["source"] for i in val)
+    print(f"\n{'origem':<15}{'treino':>8}{'validação':>11}")
+    for source in sorted(in_train | in_val):
+        note = "   <- só de um lado" if not in_train[source] or not in_val[source] else ""
+        print(f"{source:<15}{in_train[source]:>8}{in_val[source]:>11}{note}")
     ct, cv = count_classes(train), count_classes(val)
     print(f"\n{'classe':<15}{'treino':>8}{'validação':>11}")
     for c in CLASSES:
         note = "   <- sem exemplos!" if not ct[c] or not cv[c] else ""
         print(f"{c:<15}{ct[c]:>8}{cv[c]:>11}{note}")
-    print(f"\nPasta: {OUT_DIR}")
-    print(f"Para enviar ao Colab: {ZIP_FILE} ({ZIP_FILE.stat().st_size / 1e6:.0f} MB)")
+    print(f"\nPasta: {out_dir}")
+    print(f"Para enviar ao Colab: {zip_file} ({zip_file.stat().st_size / 1e6:.0f} MB)")
+    # Mesmo número no dataset e no modelo: assim dá para saber com o que cada modelo aprendeu.
+    model_name = out_dir.name.replace("dataset", "model")
+    print(f"Depois do treino, salve o best.pt como: training/models/{model_name}.pt")
 
 
 if __name__ == "__main__":

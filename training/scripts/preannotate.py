@@ -2,11 +2,21 @@
 preannotate.py — Sugere caixas (pré-anotações) para os prints no Label Studio.
 
 A ideia:
+  Você não precisa desenhar todas as caixas do zero: o script sugere, e você só
+  revisa. Ele tem dois modos.
+
+Modo padrão — usa o SEU MODELO treinado:
+  Roda o modelo de maior número de training/models em cada imagem sem anotação e
+  envia o que ele encontrou. Funciona com prints, fotos e mesas diferentes, mas
+  repete os erros do modelo: a revisão é obrigatória.
+
+Modo --slots — usa posições fixas, sem modelo nenhum:
   Na mesa do Spin & Go, cada coisa aparece sempre nos mesmos lugares. O script
   aprende esses lugares ("slots") com os prints que você JÁ anotou e, em cada
-  print novo, verifica com OpenCV o que existe em cada lugar.
+  print novo, verifica com OpenCV o que existe em cada lugar. Só funciona com
+  prints do capture.py, todos da mesma região e do mesmo tema.
 
-Etapas:
+Etapas do modo --slots:
   1. Baixa do Label Studio todos os prints e as anotações do projeto.
   2. Aprende os slots a partir das suas anotações (média das caixas parecidas).
   3. Para cada print, testa cada slot:
@@ -21,8 +31,10 @@ Etapas:
      Suas anotações nunca são alteradas: você só revisa e clica em Submit.
 
 Uso (com o Label Studio aberto e o .venv do poker_ai ativo):
-  python training/scripts/preannotate.py --evaluate   -> só testa nos prints já anotados
-  python training/scripts/preannotate.py              -> envia sugestões para os prints sem anotação
+  python training/scripts/preannotate.py              -> envia sugestões para as imagens sem anotação
+  python training/scripts/preannotate.py --evaluate   -> só testa nas imagens já anotadas
+  python training/scripts/preannotate.py --model training/models/model_001.pt
+  python training/scripts/preannotate.py --slots      -> modo antigo, por posições
 
 O token do Label Studio é pedido na hora (a digitação fica oculta) ou lido da
 variável de ambiente LABEL_STUDIO_API_KEY. Ele nunca é salvo em arquivo.
@@ -34,20 +46,20 @@ import os
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
+from urllib.parse import unquote
 
 import cv2
 import numpy as np
 import requests
 
+from folders import MANUAL_DIR, PREANNOTATE_DIR, latest_model, new_folder, original_images
+
 # ---------------------------------------------------------------------------
 # Configuração
 # ---------------------------------------------------------------------------
-SCRIPTS_DIR = Path(__file__).resolve().parent
-TRAINING_DIR = SCRIPTS_DIR.parent
-RAW_DIR = TRAINING_DIR / "datasets" / "raw"                   # prints originais
-DEBUG_DIR = TRAINING_DIR / "datasets" / "preannotate_debug"   # imagens de comparação
-
-MODEL_VERSION = "preannotate-v1"   # nome que aparece no Label Studio para estas sugestões
+# Nome que aparece no Label Studio para as sugestões do modo --slots.
+# (no modo padrão, aparece o nome do modelo, como "model_001")
+SLOTS_VERSION = "preannotate-v1"
 
 # Mesmas classes, na mesma ordem, do Labeling Setup do Label Studio.
 CLASSES = ["card", "card_back", "dealer_button", "player_panel",
@@ -91,11 +103,11 @@ class LabelStudio:
         r.raise_for_status()
         return r.content
 
-    def create_prediction(self, task_id: int, result: list[dict]) -> None:
+    def create_prediction(self, task_id: int, result: list[dict], version: str) -> None:
         """Cria uma sugestão (prediction) para uma tarefa."""
         r = self.session.post(
             f"{self.url}/api/predictions/",
-            json={"task": task_id, "result": result, "model_version": MODEL_VERSION},
+            json={"task": task_id, "result": result, "model_version": version},
             timeout=30,
         )
         r.raise_for_status()
@@ -174,12 +186,23 @@ def latest_annotation(task: dict) -> list[dict] | None:
     return valid[-1]["result"] if valid else None
 
 
+def image_name(task: dict) -> str:
+    """Nome da imagem da tarefa, sem o prefixo "xxxxxxxx-" que o Label Studio adiciona."""
+    path = unquote(task["data"]["image"])         # ex.: /data/upload/1/ca7569ce-2026-12-15_18-05-25.png
+    return Path(path).name.split("-", 1)[-1]
+
+
+def is_manual(task: dict) -> bool:
+    """Diz se a imagem veio da pasta datasets/manual."""
+    return any(p.is_relative_to(MANUAL_DIR) for p in original_images().get(image_name(task), []))
+
+
 def load_image(task: dict, ls: LabelStudio) -> np.ndarray:
-    """Abre o print da tarefa: primeiro procura em datasets/raw, senão baixa do Label Studio."""
-    path = task["data"]["image"]                  # ex.: /data/upload/1/ca7569ce-2026-12-15_18-05-25.png
-    name = Path(path).name.split("-", 1)[-1]      # o Label Studio adiciona um prefixo "xxxxxxxx-" ao nome
-    local = RAW_DIR / name
-    data = np.fromfile(local, np.uint8) if local.exists() else np.frombuffer(ls.download(path), np.uint8)
+    """Abre a imagem da tarefa: primeiro procura em captures/ e manual/, senão baixa do Label Studio."""
+    local = original_images().get(image_name(task), [])
+    # Se houver duas imagens com o mesmo nome, não dá para saber qual é: melhor baixar a certa.
+    data = (np.fromfile(local[0], np.uint8) if len(local) == 1
+            else np.frombuffer(ls.download(task["data"]["image"]), np.uint8))
     # imdecode (em vez de imread) funciona mesmo com acentos no caminho do Windows.
     return cv2.imdecode(data, cv2.IMREAD_COLOR)
 
@@ -420,13 +443,16 @@ COLORS = {"card": (57, 57, 229), "card_back": (170, 36, 142), "dealer_button": (
           "pot_chips": (53, 216, 253), "timer_bar": (3, 255, 118)}
 
 
-def evaluate(examples, model, names):
-    """Mostra, por classe, quantas caixas o script acertou nos prints já anotados."""
+def evaluate(examples, suggest, names):
+    """Mostra, por classe, quantas caixas o script acertou nas imagens já anotadas.
+
+    `suggest` é a função que recebe uma imagem e devolve as caixas sugeridas.
+    """
     stats = {c: Counter() for c in CLASSES}
-    DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+    out_dir = new_folder(PREANNOTATE_DIR, "evaluate")   # uma pasta nova a cada avaliação
 
     for (img, truth), name in zip(examples, names):
-        pred = predict(img, model)
+        pred = suggest(img)
         canvas = img.copy()
         for label in CLASSES:
             t = [b[1:] for b in truth if b[0] == label]
@@ -447,7 +473,7 @@ def evaluate(examples, model, names):
             x0, y0, x1, y1 = to_int(b)
             cv2.rectangle(canvas, (x0, y0), (x1, y1), COLORS[label], 3)
             cv2.putText(canvas, label, (x0, max(14, y0 - 5)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, COLORS[label], 2)
-        cv2.imencode(".png", canvas)[1].tofile(str(DEBUG_DIR / name))
+        cv2.imencode(".png", canvas)[1].tofile(str(out_dir / name))
 
     print(f"\n{'classe':<15}{'anotadas':>9}{'sugeridas':>11}{'acertos':>9}")
     for label in CLASSES:
@@ -455,9 +481,24 @@ def evaluate(examples, model, names):
         print(f"{label:<15}{s['anotadas']:>9}{s['sugeridas']:>11}{s['acertos']:>9}")
     total = sum(stats.values(), Counter())
     print(f"{'TOTAL':<15}{total['anotadas']:>9}{total['sugeridas']:>11}{total['acertos']:>9}")
-    print(f"\nImagens de comparação em: {DEBUG_DIR}")
+    print(f"\nImagens de comparação em: {out_dir}")
     print("(caixa fina verde = sua anotação, caixa grossa colorida = sugestão do script)")
-    print("Atenção: os slots foram aprendidos com esses mesmos prints, então o resultado aqui é otimista.")
+    print("Atenção: se estas imagens foram usadas para aprender (no treino ou nos slots), o resultado é otimista.")
+
+
+# ---------------------------------------------------------------------------
+# Modo padrão: sugestões do modelo treinado
+# ---------------------------------------------------------------------------
+
+def model_suggester(model_file: Path, conf: float):
+    """Carrega o modelo e devolve uma função que recebe a imagem e devolve as caixas."""
+    # Importado só aqui porque o YOLO demora a carregar, e o modo --slots não precisa dele.
+    from ultralytics import YOLO
+
+    from detect import detect
+
+    model = YOLO(model_file)
+    return lambda img: [(o["class"], *o["box"]) for o in detect(model, img, conf)]
 
 
 # ---------------------------------------------------------------------------
@@ -471,7 +512,20 @@ def main() -> None:
     parser.add_argument("--project", type=int, default=1, help="ID do projeto no Label Studio (padrão: 1)")
     parser.add_argument("--url", default=os.environ.get("LABEL_STUDIO_URL", "http://localhost:8080"),
                         help="Endereço do Label Studio (padrão: http://localhost:8080)")
+    parser.add_argument("--model", type=Path, default=None,
+                        help="arquivo .pt do modelo (padrão: o de maior número em training/models)")
+    parser.add_argument("--conf", type=float, default=0.5,
+                        help="confiança mínima do modelo, de 0 a 1 (padrão: 0.5)")
+    parser.add_argument("--slots", action="store_true",
+                        help="Usa posições fixas em vez do modelo (só para prints do capture.py)")
     args = parser.parse_args()
+
+    # Confere o modelo antes de pedir o token.
+    model_file = None if args.slots else (args.model or latest_model())
+    if not args.slots and model_file is None:
+        sys.exit("Nenhum modelo em training/models. O nome precisa ser como model_001.pt (ou use --slots).")
+    if model_file and not model_file.is_file():
+        sys.exit(f"Modelo não encontrado: {model_file}")
 
     # --- Conectar ---------------------------------------------------------------
     token = os.environ.get("LABEL_STUDIO_API_KEY") or getpass.getpass("Token do Label Studio (fica oculto): ").strip()
@@ -482,40 +536,54 @@ def main() -> None:
         sys.exit(f"Não consegui conectar em {args.url}. O Label Studio está aberto?")
     except requests.HTTPError as e:
         sys.exit(f"O Label Studio recusou o pedido ({e.response.status_code}). Confira o token e o ID do projeto.")
-    print(f"{len(tasks)} prints no projeto {args.project}.")
+    print(f"{len(tasks)} imagens no projeto {args.project}.")
 
-    # --- Separar anotados e não anotados ----------------------------------------
-    print("Carregando imagens...")
-    images = {t["id"]: load_image(t, ls) for t in tasks}
-    examples, names, todo = [], [], []
-    for t in tasks:
-        img = images[t["id"]]
-        result = latest_annotation(t)
-        if result:
-            examples.append((img, boxes_from_result(result, img.shape[1], img.shape[0])))
-            names.append(Path(t["data"]["image"]).name.split("-", 1)[-1])
-        else:
-            todo.append(t)
-    if not examples:
-        sys.exit("Nenhum print anotado ainda. Anote alguns no Label Studio antes de rodar.")
-    print(f"{len(examples)} anotados (usados como exemplo), {len(todo)} sem anotação.")
+    if args.slots:
+        # Fotos e prints de outras mesas têm tudo em outro lugar e atrapalhariam os slots.
+        manual = [t for t in tasks if is_manual(t)]
+        if manual:
+            tasks = [t for t in tasks if not is_manual(t)]
+            print(f"Modo --slots: {len(manual)} imagens da pasta manual/ ficaram de fora.")
 
-    model = TableModel(examples, list(images.values()))
+    # --- Separar anotadas e não anotadas ------------------------------------------
+    annotated = [t for t in tasks if latest_annotation(t)]
+    todo = [t for t in tasks if not latest_annotation(t)]
+    print(f"{len(annotated)} anotadas, {len(todo)} sem anotação.")
+    if not annotated and (args.slots or args.evaluate):
+        sys.exit("Nenhuma imagem anotada ainda. Anote algumas no Label Studio antes de rodar.")
+
+    # As anotadas servem de exemplo para os slots e de gabarito para o --evaluate.
+    examples = []
+    if args.slots or args.evaluate:
+        print("Carregando imagens...")
+        for t in annotated:
+            img = load_image(t, ls)
+            examples.append((img, boxes_from_result(latest_annotation(t), img.shape[1], img.shape[0])))
+
+    # --- Escolher quem sugere as caixas --------------------------------------------
+    if args.slots:
+        version = SLOTS_VERSION
+        table = TableModel(examples, [img for img, _ in examples] + [load_image(t, ls) for t in todo])
+        suggest = lambda img: predict(img, table)
+    else:
+        version = model_file.stem
+        suggest = model_suggester(model_file, args.conf)
+    print(f"Sugestões feitas por: {version}")
 
     if args.evaluate:
-        evaluate(examples, model, names)
+        evaluate(examples, suggest, [image_name(t) for t in annotated])
         return
 
-    # --- Enviar sugestões --------------------------------------------------------
+    # --- Enviar sugestões ----------------------------------------------------------
     sent = skipped = 0
     for t in todo:
-        # Não duplica: pula prints que já têm sugestão desta versão do script.
-        if any(p.get("model_version") == MODEL_VERSION for p in t.get("predictions", [])):
+        # Não duplica: pula imagens que já têm sugestão desta mesma versão.
+        if any(p.get("model_version") == version for p in t.get("predictions", [])):
             skipped += 1
             continue
-        img = images[t["id"]]
-        boxes = predict(img, model)
-        ls.create_prediction(t["id"], result_from_boxes(boxes, img.shape[1], img.shape[0]))
+        img = load_image(t, ls)
+        boxes = suggest(img)
+        ls.create_prediction(t["id"], result_from_boxes(boxes, img.shape[1], img.shape[0]), version)
         sent += 1
         print(f"[{sent}] tarefa {t['id']}: {len(boxes)} caixas sugeridas")
     print(f"\nFim. {sent} sugestões enviadas, {skipped} já existiam.")
