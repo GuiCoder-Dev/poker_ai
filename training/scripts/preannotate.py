@@ -44,6 +44,7 @@ import argparse
 import getpass
 import os
 import sys
+import time
 from collections import Counter, defaultdict
 from pathlib import Path
 from urllib.parse import unquote
@@ -103,14 +104,34 @@ class LabelStudio:
         r.raise_for_status()
         return r.content
 
-    def create_prediction(self, task_id: int, result: list[dict], version: str) -> None:
-        """Cria uma sugestão (prediction) para uma tarefa."""
-        r = self.session.post(
-            f"{self.url}/api/predictions/",
-            json={"task": task_id, "result": result, "model_version": version},
-            timeout=30,
-        )
+    def tasks_with_prediction(self, project_id: int, version: str) -> set[int]:
+        """Números das tarefas que já têm uma sugestão desta versão.
+
+        O get_tasks traz só o número de cada sugestão, sem dizer quem a fez.
+        Por isso é preciso pedir a lista de sugestões do projeto.
+        """
+        r = self.session.get(f"{self.url}/api/predictions/", params={"task__project": project_id}, timeout=120)
         r.raise_for_status()
+        return {p["task"] for p in r.json() if p.get("model_version") == version}
+
+    def create_prediction(self, task_id: int, result: list[dict], version: str) -> None:
+        """Cria uma sugestão (prediction) para uma tarefa.
+
+        Às vezes o Label Studio falha por um instante (erro 500), por exemplo se o banco
+        de dados dele estiver ocupado. Por isso tentamos até 4 vezes, esperando entre elas.
+        """
+        for wait in (1, 3, 6, None):
+            r = self.session.post(
+                f"{self.url}/api/predictions/",
+                json={"task": task_id, "result": result, "model_version": version},
+                timeout=30,
+            )
+            if r.status_code < 500 or wait is None:
+                break
+            time.sleep(wait)
+        if not r.ok:
+            # O motivo do erro vem no corpo da resposta: sem ele, só saberíamos o número.
+            raise requests.HTTPError(f"{r.status_code}: {r.text[:500]}", response=r)
 
 
 # ---------------------------------------------------------------------------
@@ -576,17 +597,27 @@ def main() -> None:
 
     # --- Enviar sugestões ----------------------------------------------------------
     sent = skipped = 0
+    failed = []
+    done = ls.tasks_with_prediction(args.project, version)
     for t in todo:
         # Não duplica: pula imagens que já têm sugestão desta mesma versão.
-        if any(p.get("model_version") == version for p in t.get("predictions", [])):
+        if t["id"] in done:
             skipped += 1
             continue
         img = load_image(t, ls)
         boxes = suggest(img)
-        ls.create_prediction(t["id"], result_from_boxes(boxes, img.shape[1], img.shape[0]), version)
+        try:
+            ls.create_prediction(t["id"], result_from_boxes(boxes, img.shape[1], img.shape[0]), version)
+        except requests.HTTPError as e:
+            # Uma imagem com problema não impede as outras de receberem sugestões.
+            print(f"    tarefa {t['id']}: o Label Studio recusou. {e}")
+            failed.append(t["id"])
+            continue
         sent += 1
         print(f"[{sent}] tarefa {t['id']}: {len(boxes)} caixas sugeridas")
     print(f"\nFim. {sent} sugestões enviadas, {skipped} já existiam.")
+    if failed:
+        print(f"{len(failed)} falharam (tarefas {failed}). Rode o script de novo para tentar só essas.")
 
 
 if __name__ == "__main__":
