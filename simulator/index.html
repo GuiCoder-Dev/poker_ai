@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mesa de poker - simulador</title>
+<style>
+  * { box-sizing:border-box; }
+  body { margin:0; background:#0c0d12; color:#e8e8ee; font-family:"Noto Sans","Open Sans","Segoe UI",Arial,sans-serif; }
+  body:fullscreen .top { display:none; }          /* em tela cheia fica só a mesa */
+  body:fullscreen { display:flex; align-items:center; }
+  .top { display:flex; flex-wrap:wrap; gap:14px; align-items:center; padding:8px 14px; font-size:14px; background:#1a1b22; }
+  .top select, .top button { font:inherit; color:#fff; background:#2d2f3a; border:1px solid #4a4d5c; border-radius:5px; padding:4px 8px; }
+
+  /* A mesa tem tamanho fixo (1400x796) e é ampliada ou reduzida para caber na janela.
+     Camadas: #bg (fundo) -> #table (mesa) -> #live (tudo que muda durante o jogo) */
+  #wrap { position:relative; overflow:hidden; margin:0 auto; }
+  #stage { position:absolute; left:0; top:0; width:1400px; height:796px; transform-origin:0 0; overflow:hidden; }
+  #bg, #table, #live { position:absolute; inset:0; }
+
+  /* ---------- Cartas ---------- */
+  .card { position:absolute; width:90px; height:125px; border-radius:7px; background:linear-gradient(#fff 60%,#e6e6e6); border:1px solid #9a9a9a; box-shadow:0 2px 4px #0008; line-height:1; }
+  .card .r { position:absolute; left:5px; top:3px; font:500 34px/1 "Segoe UI Semibold","Noto Sans",Arial; transform:scaleX(.88); transform-origin:0 0; }
+  .card .r.let { font:700 32px/1.05 Rockwell,"Roboto Slab",Georgia,serif; }
+  .card .r.ten { letter-spacing:-5px; }
+  .card .s { position:absolute; left:4px; top:38px; font-size:25px; }
+  .card .box { position:absolute; left:28px; top:13px; width:57px; height:102px; border:1px solid #cfcfcf; }
+  .card .pip { position:absolute; font-size:21px; transform:translate(-50%,-50%); }
+  .card .pip.inv { transform:translate(-50%,-50%) rotate(180deg); }
+  .card svg { position:absolute; inset:0; width:100%; height:100%; }
+  .card.s { color:#141414; } .card.h { color:#cc0a14; } .card.d { color:#0a5fd0; } .card.c { color:#1f8433; }
+  .back { position:absolute; width:89px; height:120px; border-radius:7px; border:4px solid #f4f0f0; box-shadow:0 2px 4px #0008;
+          background:repeating-linear-gradient(45deg,#0000 0 9px,#7d2d2d55 9px 11px), repeating-linear-gradient(-45deg,#0000 0 9px,#7d2d2d55 9px 11px), #a94545; }
+
+  /* ---------- Jogadores ---------- */
+  .panel { position:absolute; width:290px; height:90px; border-radius:45px; border:1px solid #4b4b4b; box-shadow:0 3px 9px #0009; text-align:center;
+           background:linear-gradient(#0d0d0d,#1d1d1d 49%,#272727 50%,#1a1a1a); }
+  .panel.turn { background:linear-gradient(#333,#474747 49%,#555 50%,#434343); border-color:#8a8a8a; }
+  .panel.off { opacity:.42; }
+  .panel .txt { position:absolute; top:8px; width:192px; font-size:23px; line-height:1.35; color:#c6c6c6; white-space:nowrap; }
+  .panel .txt b { display:block; margin-top:8px; font-size:27px; line-height:1.2; font-weight:500; color:#fff; }
+  .panel .go { color:#52b44d; } .panel .up { color:#f39a3e; } .panel .no { color:#9aa4ad; }
+  .panel .av { position:absolute; top:-6px; width:100px; height:100px; border-radius:50%; border:2px solid #6a6a6a; overflow:hidden; font-size:62px; line-height:94px;
+               background:radial-gradient(circle at 45% 30%,#5d86a8,#20384d); }
+  .panel .av.none { background:#1c1c1e; color:#3b3b3e; font-size:92px; line-height:88px; }
+  .panel.l .av { left:-5px; }  .panel.l .txt { right:4px; }
+  .panel.r .av { right:-5px; } .panel.r .txt { left:8px; }
+  .timer { position:absolute; width:200px; height:11px; border-radius:5px; background:#0b0b0b; overflow:hidden; }
+  .timer i { display:block; height:100%; border-radius:5px; background:linear-gradient(90deg,#f2c93a,#2fa83c) 0 0/200px 100%; animation:time 25s linear forwards; }
+  /* Tema escuro: contorno prateado, linha no meio, valores em verde e ações em azul */
+  body.dark .panel { border:2px solid #8b8d90; background:linear-gradient(#26272a,#070708 30%,#0b0b0c 75%,#232427); box-shadow:0 0 0 2px #17181a, 0 4px 10px #000a; }
+  body.dark .panel::before { content:""; position:absolute; left:26px; right:26px; top:43px; height:1px; background:linear-gradient(90deg,#0000,#6d6f73 25%,#6d6f73 75%,#0000); }
+  body.dark .panel.turn { border-color:#f2f2f2; background:linear-gradient(#77797d,#3a3b3e 30%,#3f4043 75%,#6d6f73); }
+  body.dark .panel .txt { color:#f1f1f1; }
+  body.dark .panel .txt b { color:#abe184; font-weight:400; }
+  body.dark .panel .go, body.dark .panel .up { color:#5bbcf0; font-weight:600; }
+  body.dark .panel .av.none { background:radial-gradient(circle at 45% 30%,#3a3b3e,#1d1e20); color:#494a4e; border-color:#8b8d90; }
+  body.dark .panel.off { opacity:.5; }
+  body.dark .back { border-width:3px; background:repeating-linear-gradient(45deg,#0000 0 9px,#8f171755 9px 11px), repeating-linear-gradient(-45deg,#0000 0 9px,#8f171755 9px 11px), #cf3a3a; }
+  body.dark .chips, body.dark #pot { color:#f4f4f4; }
+  @keyframes time { from { width:100%; } to { width:4%; } }
+
+  /* ---------- Fichas, pote e dealer ---------- */
+  .chips { position:absolute; transform:translate(-50%,-50%); display:flex; align-items:flex-end; gap:5px; font-size:22px; white-space:nowrap; letter-spacing:1px; }
+  .chips.col { transform:translate(-50%,0); flex-direction:column; align-items:center; gap:0; }
+  .chips span.v, #pot { padding:0 14px; border-radius:15px; background:#0a2e14a8; line-height:29px; }
+  body.red .chips span.v, body.red #pot { background:#3a0505a8; }
+  .nine .chips { font-size:20px; letter-spacing:0; gap:3px; }       /* mesa de 9: menos espaço */
+  .nine .chips span.v { padding:0 9px; }
+  .piles { display:flex; align-items:flex-end; }
+  .piles svg { display:block; margin-right:-1px; }
+  #pot { position:absolute; left:700px; top:246px; transform:translate(-50%,-50%); padding:0 17px; font-size:21px; letter-spacing:1px; white-space:nowrap; }
+  #dealer { position:absolute; width:46px; height:40px; transform:translate(-50%,-50%); }
+
+  /* Placa de prêmio (só com 3 jogadores) */
+  #prize { position:absolute; left:569px; top:58px; width:264px; height:72px; padding:5px; border:4px solid #c9c9c9; border-radius:3px; background:#8d8d8d; box-shadow:0 2px 10px #000a; display:flex; gap:2px; }
+  #prize span { flex:1; background:linear-gradient(#cfcfcf,#fff 35%,#f4f4f4 65%,#bdbdbd); color:#d31217; font:900 46px/54px Impact,"Arial Black",sans-serif; text-align:center; }
+  #prize span.x { color:#a9a9a9; font-size:42px; }
+
+  /* ---------- Chat e botões ---------- */
+  #log { position:absolute; left:0; bottom:8px; width:330px; height:112px; padding:6px 14px; overflow:hidden; display:flex; flex-direction:column; justify-content:flex-end;
+         background:linear-gradient(90deg,#1b2129cc 60%,#1b212900); font-size:15px; line-height:1.35; }
+  #acts { position:absolute; right:12px; bottom:10px; width:470px; display:none; }
+  #acts .row { display:flex; gap:10px; margin-top:8px; align-items:center; }
+  #acts button { flex:1; border:1px solid #0006; border-radius:6px; font:500 17px/1.2 "Noto Sans","Segoe UI",Arial; white-space:nowrap; cursor:pointer; }
+  #acts .q button { height:34px; background:linear-gradient(#efb90c,#cf8307); color:#231700; }
+  #acts .big button { height:60px; background:linear-gradient(#c3202a,#7c0b12); color:#fff; font-size:19px; border-color:#e0666c66; }
+  #acts button:hover { filter:brightness(1.15); }
+  #acts output { width:110px; height:32px; line-height:30px; text-align:center; font-size:18px; background:#12151b; border:1px solid #444b57; border-radius:4px; }
+  #acts input { flex:1; accent-color:#b9bcc4; }
+</style>
+</head>
+<body>
+<div class="top">
+  <label>Jogadores <select id="n"><option>3</option><option>6</option><option>9</option></select></label>
+  <label>Tema <select id="theme"><option value="dark">Escuro</option><option value="">Azul</option><option value="red">Vermelho</option></select></label>
+  <label>Valores <select id="unit"><option value="chips">Fichas</option><option value="bb">BB</option></select></label>
+  <label><input id="auto" type="checkbox"> Jogar sozinho</label>
+  <button id="new">Nova partida</button>
+  <button id="full">Tela cheia</button>
+  <span>Fichas fictícias. Os adversários jogam ao acaso.</span>
+</div>
+<div id="wrap"><div id="stage"><canvas id="bg" width="1400" height="796"></canvas><div id="table"></div><div id="live"></div></div></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const SB = 10, BB = 20, START = 500;
+const RANKS = "23456789TJQKA", SUITS = "shdc";
+const GLYPH = { s:"\u2660\uFE0E", h:"\u2665\uFE0E", d:"\u2666\uFE0E", c:"\u2663\uFE0E" };
+const NAMES = ["Você", "Tucano7", "LuaCheia", "Rio_Verde", "Capivara9", "MestreZ", "Jabuti_10", "ZeCarta", "NoiteFria"];
+const AVATARS = ["\u{1F60E}", "\u{1F99C}", "", "\u{1F30A}", "\u{1F9AB}", "", "\u{1F422}", "\u{1F920}", ""];     // vazio = avatar padrão
+
+// Lugares em sentido horário, a partir de você (embaixo).
+// x,y = centro do painel | bx,by = aposta | dx,dy = botão do dealer | av = lado do avatar
+const SEATS = [
+  { x:700,  y:664, bx:700, by:488, dx:547,  dy:545, av:"l" },
+  { x:165,  y:430, bx:440, by:440, dx:345,  dy:500, av:"r" },
+  { x:203,  y:173, bx:442, by:227, dx:300,  dy:285, av:"r" },
+  { x:700,  y:104, bx:700, by:192, dx:885,  dy:180, av:"r" },
+  { x:1200, y:173, bx:958, by:227, dx:1115, dy:285, av:"l" },
+  { x:1235, y:430, bx:960, by:440, dx:1055, dy:500, av:"l" },
+];
+
+// Mesa de 9: os lugares ficam mais próximos, então tem as próprias posições
+const SEATS9 = [
+  { x:700,  y:664, bx:700,  by:488, dx:547,  dy:545, av:"l" },
+  { x:285,  y:585, bx:455,  by:490, dx:325,  dy:470, av:"r" },
+  { x:150,  y:405, bx:380,  by:400, dx:325,  dy:345, av:"r" },
+  { x:203,  y:205, bx:378,  by:290, dx:378,  dy:215, av:"r" },
+  { x:470,  y:95,  bx:520,  by:190, dx:645,  dy:165, av:"r" },
+  { x:930,  y:95,  bx:880,  by:190, dx:757,  dy:165, av:"l" },
+  { x:1198, y:205, bx:1024, by:290, dx:1024, dy:215, av:"l" },
+  { x:1250, y:405, bx:1024, by:400, dx:1077, dy:345, av:"l" },
+  { x:1115, y:585, bx:945,  by:490, dx:1077, dy:470, av:"l" },
+];
+
+let g, gameId = 0, answer = null;
+
+/* ================= Fundo e mesa (desenhados uma vez por tema) ================= */
+const THEMES = {
+  "":   { base:"#5b80ab", edge:"#16263c", light:"#a9cdf2", dark:"#13263d", felt:["#1c7a31","#0a3d17"], rim:["#34363b","#050506"], mark:"#ffffff" },
+  red:  { base:"#8a1a1c", edge:"#240406", light:"#ff8f70", dark:"#2a0305", felt:["#cf1010","#740404"], rim:["#f3d79b","#7c4516"], mark:"#ffffff" },
+  dark: { base:"#0d0f19", edge:"#262d49", light:"#8e9cc8", dark:"#05060a", felt:["#127a30","#06451a"], rim:["#3b3c40","#070708"], mark:"#ffffff" },
+};
+function drawScene() {
+  const t = THEMES[$("theme").value || ""], c = $("bg").getContext("2d");
+  let seed = 7;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;    // sorteio fixo: o fundo sai sempre igual
+  c.globalAlpha = 1;
+  let grad = c.createRadialGradient(700, 380, 150, 700, 380, 900);
+  grad.addColorStop(0, t.edge); grad.addColorStop(.62, t.base); grad.addColorStop(1, t.edge);
+  c.fillStyle = grad; c.fillRect(0, 0, 1400, 796);
+  if (t === THEMES.dark) {
+    // Piso escuro com linhas em perspectiva
+    c.strokeStyle = t.light; c.globalAlpha = .07; c.lineWidth = 2;
+    for (let k = -14; k <= 14; k++) {
+      c.beginPath(); c.moveTo(700 + k * 70, 120); c.lineTo(700 + k * 330, 796); c.stroke();
+    }
+    for (let y = 150, step = 22; y < 796; y += step, step *= 1.32) { c.beginPath(); c.moveTo(0, y); c.lineTo(1400, y); c.stroke(); }
+  }
+  // Redemoinho: muitos traços curvos que se fecham em direção ao centro
+  c.lineCap = "round";
+  for (let i = 0; i < (t === THEMES.dark ? 0 : 190); i++) {
+    const r0 = 260 + rnd() * 720, a0 = rnd() * 6.283, len = .7 + rnd() * 1.5, thin = rnd() < .5;
+    c.beginPath();
+    for (let k = 0; k <= 40; k++) {
+      const f = k / 40, r = r0 * (1 - .3 * f), a = a0 + len * f;
+      c.lineTo(760 + r * Math.cos(a), 370 + r * .82 * Math.sin(a));
+    }
+    c.strokeStyle = rnd() < .5 ? t.light : t.dark;
+    c.globalAlpha = thin ? .1 + rnd() * .22 : .03 + rnd() * .07;
+    c.lineWidth = thin ? 1 + rnd() * 3 : 14 + rnd() * 46;
+    c.stroke();
+  }
+  c.globalAlpha = 1;
+  grad = c.createLinearGradient(0, 0, 0, 796);
+  grad.addColorStop(0, "#000000d0"); grad.addColorStop(.14, "#00000030"); grad.addColorStop(.75, "#00000000"); grad.addColorStop(1, "#00000088");
+  c.fillStyle = grad; c.fillRect(0, 0, 1400, 796);
+
+  // A borda tem uma elipse mais baixa por trás, que dá a impressão de espessura
+  $("table").innerHTML = `<svg width="1400" height="796" viewBox="0 0 1400 796">
+    <defs>
+      <radialGradient id="gf" cx="50%" cy="42%" r="58%"><stop offset="0" stop-color="${t.felt[0]}"/><stop offset=".55" stop-color="${t.felt[0]}"/><stop offset="1" stop-color="${t.felt[1]}"/></radialGradient>
+      <linearGradient id="gr" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${t.rim[0]}"/><stop offset=".5" stop-color="${t.rim[1]}"/><stop offset=".93" stop-color="${t.rim[0]}"/><stop offset="1" stop-color="${t.rim[1]}"/></linearGradient>
+      <filter id="blur" x="-20%" y="-20%" width="140%" height="150%"><feGaussianBlur stdDeviation="16"/></filter>
+      <filter id="soft"><feGaussianBlur stdDeviation="7"/></filter>
+      <filter id="grain"><feTurbulence type="fractalNoise" baseFrequency=".9" numOctaves="2"/><feColorMatrix values="0 0 0 0 0  0 0 0 0 0  0 0 0 0 0  0 0 0 .5 -.12"/></filter>
+      <clipPath id="cf"><ellipse cx="701" cy="361" rx="511" ry="229"/></clipPath>
+    </defs>
+    <ellipse cx="701" cy="410" rx="548" ry="256" fill="#000a" filter="url(#blur)"/>
+    <ellipse cx="701" cy="383" rx="541" ry="249" fill="${t.rim[1]}"/>
+    <ellipse cx="701" cy="367" rx="542" ry="250" fill="url(#gr)"/>
+    <ellipse cx="701" cy="364" rx="533" ry="242" fill="none" stroke="#fff" stroke-opacity=".13" stroke-width="2"/>
+    <path d="M182 330A521 235 0 0 1 1220 330" fill="none" stroke="#000" stroke-opacity=".6" stroke-width="9" stroke-dasharray="2 5"/>
+    <g stroke="#000" stroke-opacity=".6" stroke-width="2"><path d="M239 497l22-14M1163 497l-22-14M410 155l12 13M992 155l-12 13"/></g>
+    <ellipse cx="701" cy="361" rx="511" ry="229" fill="url(#gf)"/>
+    <g clip-path="url(#cf)">
+      <rect x="180" y="120" width="1050" height="480" filter="url(#grain)" opacity=".16"/>
+      <ellipse cx="701" cy="361" rx="513" ry="231" fill="none" stroke="#000" stroke-opacity=".75" stroke-width="22" filter="url(#soft)"/>
+      <g fill="none" stroke="${t.mark}" stroke-opacity=".06" stroke-width="5">${[0,40,80,120,160,200,240,280,320].map(a => `<path transform="rotate(${a} 701 304)" d="M701 284q58 8 62 74"/>`).join("")}</g>
+      <text x="701" y="331" text-anchor="middle" fill="${t.mark}" fill-opacity=".13" font-family="Arial Black,Arial" font-weight="900" font-size="74" textLength="450">POKER AI</text>
+    </g></svg>`;
+}
+
+/* ================= Desenho do jogo ================= */
+const money = v => $("unit").value === "bb" ? String(+(v / BB).toFixed(2)).replace(".", ",") + " BB" : v.toLocaleString("pt-BR");
+
+// Posição dos símbolos no meio da carta, em % da caixa (x, y)
+const PIPS = { 2:[[50,13],[50,87]], 3:[[50,13],[50,50],[50,87]], 4:[[18,12],[82,12],[18,88],[82,88]] };
+PIPS[5] = [...PIPS[4],[50,50]];
+PIPS[6] = [...PIPS[4],[18,50],[82,50]];
+PIPS[7] = [...PIPS[6],[50,31]];
+PIPS[8] = [...PIPS[7],[50,69]];
+PIPS[9] = [[18,12],[82,12],[18,37],[82,37],[18,63],[82,63],[18,88],[82,88],[50,50]];
+PIPS[10] = [...PIPS[9].slice(0,8),[50,24],[50,76]];
+
+// Figura de J, Q e K: desenha a metade de cima e repete de cabeça para baixo.
+function faceSvg(r, suit) {
+  const ink = { s:"#1b1b1b", h:"#c3121c", d:"#1458c4", c:"#1f8433" }[suit], gold = "#f2c22e", red = "#c3121c";
+  const hat = r === "K" ? `<path d="M18 13l-2-11 7 5 6-7 6 7 7-5-2 11z" fill="${gold}" stroke="#222" stroke-width=".8"/><path d="M18 13h22v3H18z" fill="${red}"/>`
+    : r === "Q" ? `<path d="M20 12l-1-8 5 4 5-6 5 6 5-4-1 8z" fill="${gold}" stroke="#222" stroke-width=".8"/>`
+    : `<path d="M16 13q2-10 14-10 10 0 13 7l-4 4z" fill="${ink}" stroke="#222" stroke-width=".8"/><path d="M41 9q9-6 8-9" stroke="${gold}" stroke-width="2.4" fill="none"/>`;
+  const hair = r === "Q" ? `<path d="M19 13q-6 16 0 24h20q6-8 0-24z" fill="#e0a92a" stroke="#222" stroke-width=".7"/>`
+    : `<path d="M18 14q-4 12 1 17h20q5-5 1-17z" fill="${r === "K" ? "#e9e4d8" : "#e0a92a"}" stroke="#222" stroke-width=".7"/>`;
+  const beard = r === "K" ? `<path d="M22 25q7 5 14 0l-2 10-5 3-5-3z" fill="#e9e4d8" stroke="#222" stroke-width=".6"/>` : "";
+  const half = `<path d="M0 51V42q14-11 29-11t28 11v9z" fill="${red}" stroke="#222" stroke-width=".8"/>
+    <path d="M4 51q3-10 13-14l5 14zM53 51q-3-10-13-14l-5 14z" fill="${ink}"/>
+    <path d="M8 51l8-12M14 51l5-13M49 51l-8-12M43 51l-5-13" stroke="${gold}" stroke-width="1.8"/>
+    <path d="M23 34h12l3 17H20z" fill="${gold}" stroke="#222" stroke-width=".7"/><path d="M26 37l3 4 3-4M25 44l4 4 4-4" stroke="${red}" stroke-width="1.5" fill="none"/>
+    ${hair}<path d="M22 14h14v11q-1 8-7 8t-7-8z" fill="#fbe3cb" stroke="#222" stroke-width=".7"/>
+    <path d="M24 19h3M31 19h3M29 20l-1 5h2" stroke="#222" stroke-width="1" fill="none"/><path d="M27 28.500h4" stroke="${red}" stroke-width="1.300"/>${beard}${hat}`;
+  return `<svg viewBox="0 0 57 102" preserveAspectRatio="none"><rect width="57" height="102" fill="#fffdf4"/><g>${half}</g><g transform="rotate(180 28.5 51)">${half}</g></svg>
+    <span class="pip" style="left:15%;top:12%;font-size:17px">${GLYPH[suit]}</span><span class="pip inv" style="left:85%;top:88%;font-size:17px">${GLYPH[suit]}</span>`;
+}
+// Ás: coroa de folhas em volta do naipe
+const WREATH = `<svg viewBox="0 0 57 102"><g fill="none" stroke="#b5232f" stroke-width="1.500">${Array.from({ length:18 }, (_, i) =>
+  `<g transform="rotate(${i * 20} 28.500 51)"><path d="M28.500 28q5-5 7 0-4 4-7 0zM29 31q-1-7 4-8"/></g>`).join("")}</g></svg>`;
+
+function cardHtml(c, x, y) {
+  const r = c[0] === "T" ? "10" : c[0], s = GLYPH[c[1]];
+  const middle = r === "A" ? WREATH + `<span class="pip" style="left:50%;top:50%;font-size:25px">${s}</span>`
+    : PIPS[r] ? PIPS[r].map(p => `<span class="pip ${p[1] > 50 ? "inv" : ""}" style="left:${p[0]}%;top:${p[1]}%">${s}</span>`).join("")
+    : faceSvg(r, c[1]);
+  const kind = r === "10" ? "ten" : PIPS[r] ? "" : "let";
+  return `<div class="card ${c[1]}" style="left:${x}px;top:${y}px"><div class="box">${middle}</div><span class="r ${kind}">${r}</span><span class="s">${s}</span></div>`;
+}
+
+const CHIPS = [[1000,"#d9a400","1K"],[500,"#7a3fb0","500"],[100,"#26262a","100"],[25,"#5fc51a","25"],[5,"#d81c26","5"]];
+// maxPiles limita a largura: as pilhas são só ilustração, quem vale é o número ao lado
+function pilesHtml(v, maxPiles = 4) {
+  let html = "", piles = 0;
+  for (const [value, color, text] of CHIPS) {
+    const n = Math.min(Math.floor(v / value), 6), h = 36 + (n - 1) * 6;
+    v -= Math.floor(v / value) * value;
+    if (!n || piles++ >= maxPiles) continue;
+    let s = "";
+    for (let i = 0; i < n; i++) {                       // de baixo para cima
+      const y = h - 20 - i * 6;
+      s += `<ellipse cx="21" cy="${y + 4}" rx="20" ry="15.500" fill="#0009"/><ellipse cx="21" cy="${y + 3}" rx="20" ry="15.500" fill="${color}"/>
+        <ellipse cx="21" cy="${y + 3}" rx="18.500" ry="14" fill="none" stroke="#f2f2f2" stroke-width="3" stroke-dasharray="7 10.300"/>`;
+    }
+    const y = h - 20 - (n - 1) * 6;
+    s += `<ellipse cx="21" cy="${y}" rx="20" ry="15.500" fill="${color}" stroke="#0006" stroke-width=".8"/>
+      <ellipse cx="21" cy="${y}" rx="17" ry="12.700" fill="none" stroke="#f2f2f2" stroke-width="5" stroke-dasharray="6.500 9.100"/>
+      <ellipse cx="21" cy="${y}" rx="13" ry="9.800" fill="#f5f5f5" stroke="#0005" stroke-width=".7"/>
+      <text x="21" y="${y + 5}" text-anchor="middle" fill="#1a1a1a" font-family="Arial Narrow,Arial" font-weight="700" font-size="14" letter-spacing="0">${text}</text>`;
+    html += `<svg width="42" height="${h}">${s}</svg>`;
+  }
+  return `<div class="piles">${html}</div>`;
+}
+
+const DEALER = `<svg viewBox="0 0 46 40"><ellipse cx="23" cy="23" rx="22" ry="16.500" fill="#8f8f8f"/><ellipse cx="23" cy="19" rx="22" ry="17" fill="#dedede"/><ellipse cx="23" cy="18.500" rx="19" ry="14.500" fill="#fafafa"/>
+  <path d="M23 6q12 9 12 15 0 5-5 5-3 0-5-2l2 6h-8l2-6q-2 2-5 2-5 0-5-5 0-6 12-15z" fill="#d3121c"/></svg>`;
+const COLOR = { Pago:"go", Passo:"go", Aumento:"up", Aposta:"up", Desisto:"no" };
+
+function draw() {
+  let h = "";
+  const dark = $("theme").value === "dark";      // no tema escuro todos usam o avatar padrão
+  if (g.players.length === 3 && !dark) h += `<div id="prize">${["1","0","0"].map(x => `<span>${x}</span>`).join("")}${`<span class="x">${GLYPH.s}</span>`.repeat(3)}</div>`;
+  for (const p of g.players) {
+    const s = p.seat, left = s.x - 145, top = s.y - 45;
+    const mid = s.x + (s.av === "l" ? 1 : -1) * (p.hero ? 1 : 0);
+    if (p.cards.length && !p.folded) p.cards.forEach((c, i) => {
+      const x = mid - (s.av === "l" ? 91 : 91) + i * 93;
+      h += p.hero || p.show ? cardHtml(c, x, Math.max(2, top - 64)) : `<div class="back" style="left:${x}px;top:${top - 39}px"></div>`;
+    });
+    const stack = p.stack === 0 && p.cards.length && !p.folded ? "All In" : money(p.stack);
+    h += `<div class="panel ${s.av} ${g.turn === p ? "turn" : ""} ${p.folded || p.out ? "off" : ""}" style="left:${left}px;top:${top}px">
+      <div class="av ${p.avatar && !dark ? "" : "none"}">${!dark && p.avatar || GLYPH.s}</div><div class="txt"><span class="${p.label ? COLOR[p.label] || "go" : ""}">${p.label || p.name}</span><b>${stack}</b></div></div>`;
+    if (g.turn === p) h += `<div class="timer" style="left:${s.x - 100}px;top:${top + 97}px"><i></i></div>`;
+    if (p.bet) {
+      const value = `<span class="v">${money(p.bet)}</span>`, piles = pilesHtml(p.bet, 2);
+      h += `<div class="chips" style="left:${s.bx}px;top:${s.by}px">${s.x > 900 ? value + piles : piles + value}</div>`;
+    }
+  }
+  const d = g.players[g.dealer].seat;
+  h += `<div id="dealer" style="left:${d.dx}px;top:${d.dy}px">${DEALER}</div>`;
+  g.board.forEach((c, i) => h += cardHtml(c, 461 + i * 98, 263));
+  const total = g.pot + g.players.reduce((a, p) => a + p.bet, 0);
+  if (total) h += `<div id="pot">Pote: ${money(total)}</div>`;
+  if (g.pot) h += `<div class="chips col" style="left:700px;top:382px">${pilesHtml(g.pot)}<span class="v">${money(g.pot)}</span></div>`;
+  h += `<div id="log">${g.log.slice(-5).map(t => `<div>${t}</div>`).join("")}</div><div id="acts"></div>`;
+  $("live").className = g.players.length === 9 ? "nine" : "";
+  $("live").innerHTML = h;
+}
+
+/* ================= Força da mão ================= */
+const HANDS = ["carta alta","um par","dois pares","trinca","sequência","flush","full house","quadra","straight flush"];
+function straight(ranks) {
+  const set = new Set(ranks);
+  if (set.has(14)) set.add(1);                       // o ás também vale 1
+  for (let top = 14; top >= 5; top--) if ([0,1,2,3,4].every(k => set.has(top - k))) return top;
+  return 0;
+}
+// Devolve [categoria, desempates...]; quem tiver a lista maior ganha.
+function evaluate(cards) {
+  const all = cards.map(c => ({ r: RANKS.indexOf(c[0]) + 2, s: c[1] })).sort((a, b) => b.r - a.r);
+  const ranks = all.map(c => c.r);
+  const suit = [...SUITS].find(s => all.filter(c => c.s === s).length >= 5);
+  const suited = suit ? all.filter(c => c.s === suit).map(c => c.r) : [];
+  const groups = [...new Set(ranks)].map(r => [ranks.filter(x => x === r).length, r]).sort((a, b) => b[0] - a[0] || b[1] - a[1]);
+  const others = (...used) => [...new Set(ranks)].filter(r => !used.includes(r));
+  const [n1, r1] = groups[0], [n2, r2] = groups[1] || [0, 0];
+  if (suit && straight(suited)) return [8, straight(suited)];
+  if (n1 === 4) return [7, r1, others(r1)[0]];
+  if (n1 === 3 && n2 >= 2) return [6, r1, Math.max(...groups.slice(1).filter(x => x[0] >= 2).map(x => x[1]))];
+  if (suit) return [5, ...suited.slice(0, 5)];
+  if (straight(ranks)) return [4, straight(ranks)];
+  if (n1 === 3) return [3, r1, ...others(r1).slice(0, 2)];
+  if (n1 === 2 && n2 === 2) return [2, r1, r2, others(r1, r2)[0]];
+  if (n1 === 2) return [1, r1, ...others(r1).slice(0, 3)];
+  return [0, ...ranks.slice(0, 5)];
+}
+function compare(a, b) {
+  for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] || 0) !== (b[i] || 0)) return (a[i] || 0) - (b[i] || 0);
+  return 0;
+}
+
+/* ================= Jogo ================= */
+// Se uma partida nova começou durante a espera, interrompe a antiga.
+async function sleep(ms, id) { await new Promise(r => setTimeout(r, ms)); if (id !== gameId) throw "stop"; }
+const inHand = () => g.players.filter(p => !p.out && !p.folded);
+function next(i) { do i = (i + 1) % g.players.length; while (g.players[i].out); return i; }
+function put(p, v) { v = Math.min(v, p.stack); p.stack -= v; p.bet += v; p.total += v; }
+function shuffledDeck() {
+  const d = [...RANKS].flatMap(r => [...SUITS].map(s => r + s));
+  for (let i = d.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [d[i], d[j]] = [d[j], d[i]]; }
+  return d;
+}
+
+// Mostra os botões e espera o seu clique.
+function askHero(p, current, minTo) {
+  const call = Math.min(current - p.bet, p.stack), max = p.bet + p.stack, canRaise = max > current;
+  const from = Math.min(minTo, max), box = $("acts");
+  const total = g.pot + g.players.reduce((a, q) => a + q.bet, 0) + call;       // pote depois de pagar
+  const quick = [["Mín", from], ["50%", current + total / 2], ["Pote", current + total], ["Máx", max]];
+  box.style.display = "block";
+  box.innerHTML = (canRaise ? `<div class="row q">${quick.map(q => `<button>${q[0]}</button>`).join("")}</div>
+    <div class="row"><output id="val"></output><input id="amt" type="range" aria-label="Valor do aumento" min="${from}" max="${max}" step="1" value="${from}"></div>` : "") +
+    `<div class="row big"><button id="bf">Desistir</button><button id="bc">${call ? "Pagar<br>" + money(call) : "Passar"}</button>${canRaise ? `<button id="br"></button>` : ""}</div>`;
+  return new Promise(resolve => {
+    answer = resolve;
+    $("bf").onclick = () => resolve({ type:"fold" });
+    $("bc").onclick = () => resolve({ type:"call" });
+    if (!canRaise) return;
+    const text = () => { $("br").innerHTML = (current ? "Aumentar para" : "Apostar") + "<br>" + money(+$("amt").value); $("val").textContent = money(+$("amt").value); };
+    text(); $("amt").oninput = text;
+    // O navegador já limita o valor entre o mínimo e o máximo da barra
+    box.querySelectorAll(".q button").forEach((b, k) => b.onclick = () => { $("amt").value = Math.round(quick[k][1]); text(); });
+    $("br").onclick = () => resolve({ type:"raise", to:+$("amt").value });
+  });
+}
+function askBot(p, current, minTo) {
+  const call = current - p.bet, max = p.bet + p.stack, x = Math.random();
+  if (max > current && x < .16) return { type:"raise", to: Math.min(max, x < .02 ? max : minTo + BB * Math.floor(Math.random() * 3)) };
+  if (call > 0 && Math.random() < .2 + .5 * Math.min(1, call / (p.stack + 1))) return { type:"fold" };
+  return { type:"call" };
+}
+
+async function bettingRound(first, current, id) {
+  let raise = BB, i = first;
+  const acted = new Set();
+  const pending = p => !p.out && !p.folded && p.stack > 0 && (!acted.has(p) || p.bet < current);
+  while (inHand().length > 1 && g.players.some(pending)) {
+    const p = g.players[i];
+    // Se todos os outros já estão all in e não há nada a pagar, não existe decisão.
+    const alone = inHand().filter(q => q.stack > 0).length <= 1 && p.bet >= current;
+    if (pending(p) && alone) break;
+    if (pending(p)) {
+      g.turn = p; p.label = ""; draw();
+      const minTo = current + raise;
+      let a;
+      if (p.hero && !$("auto").checked) { a = await askHero(p, current, minTo); if (id !== gameId) throw "stop"; }
+      else { await sleep(900, id); a = askBot(p, current, minTo); }
+      acted.add(p);
+      if (a.type === "fold") { p.folded = true; p.label = "Desisto"; }
+      else if (a.type === "raise") {
+        p.label = current ? "Aumento" : "Aposta";
+        put(p, a.to - p.bet);
+        raise = Math.max(raise, p.bet - current); current = p.bet;
+      } else { p.label = p.bet < current ? "Pago" : "Passo"; put(p, current - p.bet); }
+      g.log.push(`${p.name}: ${p.label}${p.bet && !p.folded ? " " + money(p.bet) : ""}`);
+      g.turn = null; draw(); await sleep(500, id);
+    }
+    i = next(i);
+  }
+  for (const p of g.players) { g.pot += p.bet; p.bet = 0; if (!p.folded) p.label = ""; }
+  draw(); await sleep(500, id);
+}
+
+// Divide o pote em camadas, para o caso de all in com valores diferentes.
+function payPot() {
+  const alive = inHand(), won = new Map();
+  const score = new Map(alive.map(p => [p, alive.length > 1 ? evaluate([...p.cards, ...g.board]) : [0]]));
+  let last = 0;
+  for (const level of [...new Set(alive.map(p => p.total))].sort((a, b) => a - b)) {
+    const layer = g.players.reduce((a, p) => a + Math.max(0, Math.min(p.total, level) - last), 0);
+    const able = alive.filter(p => p.total >= level);
+    const best = able.reduce((a, b) => compare(score.get(b), score.get(a)) > 0 ? b : a);
+    const winners = able.filter(p => compare(score.get(p), score.get(best)) === 0);
+    winners.forEach((p, k) => won.set(p, (won.get(p) || 0) + Math.floor(layer / winners.length) + (k < layer % winners.length ? 1 : 0)));
+    last = level;
+  }
+  // Fichas de quem desistiu tendo apostado mais que todos os que ficaram
+  const extra = g.players.reduce((a, p) => a + Math.max(0, p.total - last), 0);
+  if (extra) { const p = [...won.keys()].pop(); won.set(p, won.get(p) + extra); }
+  for (const [p, v] of won) {
+    p.stack += v; p.label = "Venceu " + money(v);
+    g.log.push(`${p.name} venceu ${money(v)}${alive.length > 1 ? " com " + HANDS[score.get(p)[0]] : ""}`);
+  }
+  g.pot = 0;
+}
+
+async function playHand(id) {
+  for (const p of g.players) Object.assign(p, { out: p.stack === 0, folded:false, show:false, bet:0, total:0, label:"", cards:[] });
+  const deck = shuffledDeck();
+  g.board = []; g.pot = 0; g.turn = null;
+  g.dealer = next(g.dealer);
+  const playing = g.players.filter(p => !p.out);
+  playing.forEach(p => p.cards = [deck.pop(), deck.pop()]);
+  const sb = playing.length === 2 ? g.dealer : next(g.dealer), bb = next(sb);   // no heads-up o dealer é o small blind
+  put(g.players[sb], SB); put(g.players[bb], BB);
+  g.log.push("--- Nova mão ---"); draw(); await sleep(700, id);
+
+  await bettingRound(next(bb), BB, id);
+  for (const n of [3, 1, 1]) {
+    if (inHand().length < 2) break;
+    // Todos all in: abre as cartas antes de completar a mesa
+    if (inHand().filter(p => p.stack > 0).length <= 1) inHand().forEach(p => p.show = true);
+    for (let k = 0; k < n; k++) g.board.push(deck.pop());
+    draw(); await sleep(900, id);
+    await bettingRound(next(g.dealer), 0, id);
+  }
+  if (inHand().length > 1) { inHand().forEach(p => p.show = true); draw(); await sleep(1000, id); }
+  payPot(); draw(); await sleep(3200, id);
+}
+
+async function newGame() {
+  const id = ++gameId;
+  if (answer) { answer({ type:"fold" }); answer = null; }     // solta a espera da partida anterior
+  const seats = { 3:[SEATS[0], SEATS[2], SEATS[4]], 6:SEATS, 9:SEATS9 }[$("n").value];
+  g = { board:[], pot:0, turn:null, log:[], dealer: Math.floor(Math.random() * seats.length),
+        players: seats.map((s, i) => ({ name:NAMES[i], avatar:AVATARS[i], hero:i === 0, seat:s, stack:START, cards:[], bet:0, total:0 })) };
+  try {
+    while (g.players[0].stack > 0 && g.players.filter(p => p.stack > 0).length > 1) await playHand(id);
+    g.log.push(g.players[0].stack > 0 ? "Você venceu a partida!" : "Você foi eliminado. Clique em Nova partida."); draw();
+    if ($("auto").checked) { await sleep(3000, id); newGame(); }     // no automático, emenda outra partida
+  } catch (e) { if (e !== "stop") throw e; }
+}
+
+function fit() {
+  const w = document.documentElement.clientWidth, h = innerHeight - document.querySelector(".top").offsetHeight;   // offsetHeight é 0 com a barra escondida
+  const k = Math.max(.3, Math.min(w / 1400, h / 796));
+  $("wrap").style.width = 1400 * k + "px"; $("wrap").style.height = 796 * k + "px";
+  $("stage").style.transform = `scale(${k})`;
+}
+addEventListener("resize", fit);
+document.addEventListener("fullscreenchange", fit);
+$("full").onclick = () => document.body.requestFullscreen();   // Esc sai da tela cheia
+// Ligar o modo automático na sua vez já faz a jogada pendente (passar ou pagar).
+$("auto").onchange = () => { if ($("auto").checked && answer) answer({ type:"call" }); };
+$("new").onclick = $("n").onchange = newGame;
+$("theme").onchange = () => { document.body.className = $("theme").value; drawScene(); if (!g.turn || !g.turn.hero) draw(); };
+// Trocar a unidade só redesenha; se for a sua vez, a troca aparece depois da sua jogada.
+$("unit").onchange = () => { if (!g.turn || !g.turn.hero) draw(); };
+document.body.className = $("theme").value;
+drawScene(); fit(); newGame();
+</script>
+</body>
+</html>
