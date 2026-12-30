@@ -10,7 +10,7 @@ ficam escritos em um lugar só.
     manual/photos/  manual/prints/    <- o que você adiciona à mão
     preannotate/evaluate_001/         <- preannotate.py --evaluate
     yolo/dataset_001/ e .zip          <- prepare_dataset.py
-    detections/detect_001_.../        <- detect.py
+    detections/detect_001_.../        <- detect.py, watch.py
 """
 
 import re
